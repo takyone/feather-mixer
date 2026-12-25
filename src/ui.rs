@@ -7,7 +7,7 @@ use std::time::Instant;
 use block2::RcBlock;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSBackingStoreType, NSBezierPath, NSButton, NSColor, NSEvent, NSEventMask,
     NSEventModifierFlags, NSEventType, NSFont, NSImage, NSImageScaling, NSImageView,
@@ -18,7 +18,10 @@ use objc2_app_kit::{
     NSWindowStyleMask, NSWorkspace,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSObject, NSObjectProtocol, NSString, NSTimer, NSURL};
+use objc2_foundation::{
+    NSDistributedNotificationCenter, NSMutableDictionary, NSNotification, NSNumber, NSObject,
+    NSObjectProtocol, NSString, NSTimer, NSURL,
+};
 use objc2_quartz_core::CATransaction;
 
 use crate::config::AppVolumePref;
@@ -447,6 +450,7 @@ define_class!(
                 .engine
                 .borrow_mut()
                 .set_app_pref(&app_key, AppVolumePref::clamped(vol, muted));
+            self.broadcast_volume_state(&app_key, vol, muted);
             self.update_header_and_footer();
             self.update_status_icon(mtm);
         }
@@ -477,6 +481,7 @@ define_class!(
                 .engine
                 .borrow_mut()
                 .set_app_pref(&app_key, new_pref);
+            self.broadcast_volume_state(&app_key, new_pref.volume, new_pref.muted);
             self.update_header_and_footer();
             self.update_status_icon(mtm);
         }
@@ -512,8 +517,85 @@ define_class!(
             let mtm = MainThreadMarker::from(self);
             self.ivars().session_pinned_keys.borrow_mut().clear();
             self.ivars().engine.borrow_mut().reset_all();
+            self.broadcast_reset_all();
             self.rebuild_rows_and_layout(mtm);
             self.update_status_icon(mtm);
+        }
+
+        /// Remote per-app volume command from companion Feather apps (e.g. FeatherNotch)
+        /// so only FeatherMixer owns Core Audio Process Taps (zero double-audio!).
+        #[unsafe(method(onRemoteSetVolume:))]
+        fn on_remote_set_volume(&self, note: &NSNotification) {
+            let mtm = MainThreadMarker::from(self);
+            let Some(info) = note.userInfo() else { return };
+            let key_ns = NSString::from_str("key");
+            let vol_ns = NSString::from_str("volume");
+            let mute_ns = NSString::from_str("muted");
+            let save_ns = NSString::from_str("save");
+
+            let app_key: Option<String> = unsafe {
+                let obj: Option<Retained<AnyObject>> = msg_send![&*info, objectForKey: &*key_ns];
+                obj.and_then(|v| {
+                    let is_str: bool = msg_send![&*v, isKindOfClass: NSString::class()];
+                    if is_str {
+                        let s: &NSString = &*(Retained::as_ptr(&v) as *const NSString);
+                        Some(s.to_string())
+                    } else {
+                        None
+                    }
+                })
+            };
+            let Some(app_key) = app_key else { return };
+
+            let volume: f32 = unsafe {
+                let obj: Option<Retained<AnyObject>> = msg_send![&*info, objectForKey: &*vol_ns];
+                obj.and_then(|v| {
+                    let is_num: bool = msg_send![&*v, isKindOfClass: NSNumber::class()];
+                    if is_num {
+                        let n: &NSNumber = &*(Retained::as_ptr(&v) as *const NSNumber);
+                        Some(n.floatValue())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(1.0)
+            };
+            let muted: bool = unsafe {
+                let obj: Option<Retained<AnyObject>> = msg_send![&*info, objectForKey: &*mute_ns];
+                obj.and_then(|v| {
+                    let is_num: bool = msg_send![&*v, isKindOfClass: NSNumber::class()];
+                    if is_num {
+                        let n: &NSNumber = &*(Retained::as_ptr(&v) as *const NSNumber);
+                        Some(n.boolValue())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(false)
+            };
+            let save: bool = unsafe {
+                let obj: Option<Retained<AnyObject>> = msg_send![&*info, objectForKey: &*save_ns];
+                obj.and_then(|v| {
+                    let is_num: bool = msg_send![&*v, isKindOfClass: NSNumber::class()];
+                    if is_num {
+                        let n: &NSNumber = &*(Retained::as_ptr(&v) as *const NSNumber);
+                        Some(n.boolValue())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(true)
+            };
+
+            let pref = AppVolumePref::clamped(volume, muted);
+            self.ivars()
+                .engine
+                .borrow_mut()
+                .set_app_pref_with_save(&app_key, pref, save);
+            self.update_status_icon(mtm);
+            if self.ivars().is_open.get() && !self.any_slider_dragging() {
+                self.rebuild_rows_and_layout(mtm);
+            }
         }
 
         #[unsafe(method(onMoreMenuClicked:))]
@@ -798,8 +880,67 @@ impl FeatherMixerController {
         controller.update_status_icon(mtm);
         controller.update_header_and_footer();
 
+        // Listen for remote volume commands from companion Feather apps (e.g. FeatherNotch)
+        let center = NSDistributedNotificationCenter::defaultCenter();
+        unsafe {
+            center.addObserver_selector_name_object(
+                &controller,
+                sel!(onRemoteSetVolume:),
+                Some(&NSString::from_str("com.takyone.feather-mixer.setVolume")),
+                None,
+            );
+        }
+
         // Pure event-driven CoreAudio push when closed -> zero polling timers!
         controller
+    }
+
+    fn broadcast_volume_state(&self, app_key: &str, volume: f32, muted: bool) {
+        let dict = NSMutableDictionary::<NSString, AnyObject>::new();
+        unsafe {
+            let k_key = NSString::from_str("key");
+            let v_key = NSString::from_str(app_key);
+            let _: () = msg_send![&dict, setObject: &*v_key, forKey: &*k_key];
+
+            let k_vol = NSString::from_str("volume");
+            let v_vol = NSNumber::new_f32(volume);
+            let _: () = msg_send![&dict, setObject: &*v_vol, forKey: &*k_vol];
+
+            let k_mute = NSString::from_str("muted");
+            let v_mute = NSNumber::new_bool(muted);
+            let _: () = msg_send![&dict, setObject: &*v_mute, forKey: &*k_mute];
+
+            let center = NSDistributedNotificationCenter::defaultCenter();
+            let name = NSString::from_str("com.takyone.feather-mixer.stateChanged");
+            let obj = NSString::from_str("feather-mixer");
+            let _: () = msg_send![
+                &center,
+                postNotificationName: &*name,
+                object: &*obj,
+                userInfo: &*dict,
+                deliverImmediately: objc2::runtime::Bool::YES
+            ];
+        }
+    }
+
+    fn broadcast_reset_all(&self) {
+        let dict = NSMutableDictionary::<NSString, AnyObject>::new();
+        unsafe {
+            let k_reset = NSString::from_str("resetAll");
+            let v_reset = NSNumber::new_bool(true);
+            let _: () = msg_send![&dict, setObject: &*v_reset, forKey: &*k_reset];
+
+            let center = NSDistributedNotificationCenter::defaultCenter();
+            let name = NSString::from_str("com.takyone.feather-mixer.stateChanged");
+            let obj = NSString::from_str("feather-mixer");
+            let _: () = msg_send![
+                &center,
+                postNotificationName: &*name,
+                object: &*obj,
+                userInfo: &*dict,
+                deliverImmediately: objc2::runtime::Bool::YES
+            ];
+        }
     }
 
     fn handle_coreaudio_wakeup(&self) {

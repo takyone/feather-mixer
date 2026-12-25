@@ -479,9 +479,15 @@ impl TapEngine {
     }
 
     pub fn set_app_pref(&mut self, app_key: &str, pref: AppVolumePref) {
+        self.set_app_pref_with_save(app_key, pref, true);
+    }
+
+    pub fn set_app_pref_with_save(&mut self, app_key: &str, pref: AppVolumePref, save: bool) {
         let pref = AppVolumePref::clamped(pref.volume, pref.muted);
         self.config.set(app_key, pref);
-        self.config.save();
+        if save {
+            self.config.save();
+        }
 
         if !pref.needs_tap() {
             // Release tap immediately -> zero overhead!
@@ -492,6 +498,14 @@ impl TapEngine {
         if let Some(tap) = self.active_taps.get(app_key) {
             tap.update_gain(pref);
             return;
+        }
+
+        if !self.apps.iter().any(|a| a.key == app_key) {
+            self.refresh_apps_and_sync_taps();
+            if let Some(tap) = self.active_taps.get(app_key) {
+                tap.update_gain(pref);
+                return;
+            }
         }
 
         let Some(app) = self.apps.iter().find(|a| a.key == app_key).cloned() else {
