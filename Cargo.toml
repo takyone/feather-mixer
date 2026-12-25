@@ -33,18 +33,23 @@ objc2-app-kit = { version = "0.3", features = [
     "NSEvent",
     "NSFont",
     "NSGraphics",
+    "NSGraphicsContext",
     "NSImage",
     "NSImageView",
-    "NSPopover",
+    "NSMenu",
+    "NSMenuItem",
+    "NSPanel",
     "NSResponder",
     "NSRunningApplication",
+    "NSScreen",
     "NSScrollView",
+    "NSShadow",
     "NSStatusBar",
     "NSStatusBarButton",
     "NSStatusItem",
     "NSTextField",
+    "NSTrackingArea",
     "NSView",
-    "NSViewController",
     "NSVisualEffectView",
     "NSWindow",
     "NSWorkspace",
@@ -56,7 +61,8 @@ objc2-core-foundation = { version = "0.3", features = [
     "CFCGTypes",
 ] }
 objc2-core-graphics = { version = "0.3", features = ["CGColor", "CGGeometry"] }
-objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer", "CATransaction"] }
+block2 = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 libc = "0.2"
