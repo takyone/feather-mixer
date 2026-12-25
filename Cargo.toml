@@ -1,0 +1,68 @@
+[package]
+name = "feather-mixer"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["takyone"]
+repository = "https://github.com/takyone/feather-mixer"
+description = "Zero-overhead macOS per-app volume mixer powered by Core Audio Process Tap (no virtual driver required)"
+
+[dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSArray",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSGeometry",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+    "NSURL",
+    "NSValue",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSBezierPath",
+    "NSButton",
+    "NSCell",
+    "NSClipView",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSImage",
+    "NSImageView",
+    "NSPopover",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScrollView",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSTextField",
+    "NSView",
+    "NSViewController",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3", features = [
+    "CFBase",
+    "CFDictionary",
+    "CFString",
+    "CFCGTypes",
+] }
+objc2-core-graphics = { version = "0.3", features = ["CGColor", "CGGeometry"] }
+objc2-quartz-core = { version = "0.3", features = ["CALayer"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
