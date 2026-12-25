@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::config::{AppVolumePref, MixerConfig};
 use crate::coreaudio::{
@@ -10,6 +11,10 @@ use crate::coreaudio::{
 };
 use crate::dsp::{self, GainState};
 use crate::process::{self, AudioApp};
+
+/// How long an app that just made a sound (e.g., a 0.4s notification chime) stays
+/// promoted in the main mixer list so the user can easily turn it down or mute it.
+pub const RECENT_AUDIO_GRACE: Duration = Duration::from_secs(60);
 
 static NEXT_AGG_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -151,10 +156,14 @@ impl Drop for ActiveTap {
 struct ListenerFlags {
     output_changed: AtomicBool,
     processes_changed: AtomicBool,
+    running_changed: AtomicBool,
+    wakeup_scheduled: AtomicBool,
+    recent_oid_events: Mutex<HashMap<AudioObjectID, Instant>>,
+    wakeup_fn: Option<fn()>,
 }
 
 unsafe extern "C" fn coreaudio_property_listener(
-    _object_id: AudioObjectID,
+    object_id: AudioObjectID,
     num_addresses: u32,
     addresses: *const AudioObjectPropertyAddress,
     client_data: *mut c_void,
@@ -164,11 +173,29 @@ unsafe extern "C" fn coreaudio_property_listener(
     }
     let flags = unsafe { &*(client_data as *const ListenerFlags) };
     let slice = unsafe { std::slice::from_raw_parts(addresses, num_addresses as usize) };
+    let mut trigger_wakeup = false;
+
     for addr in slice {
         if addr.m_selector == coreaudio::kAudioHardwarePropertyDefaultOutputDevice {
             flags.output_changed.store(true, Ordering::Release);
+            trigger_wakeup = true;
         } else if addr.m_selector == coreaudio::kAudioHardwarePropertyProcessObjectList {
             flags.processes_changed.store(true, Ordering::Release);
+            trigger_wakeup = true;
+        } else if addr.m_selector == coreaudio::kAudioProcessPropertyIsRunningOutput {
+            if let Ok(mut map) = flags.recent_oid_events.lock() {
+                map.insert(object_id, Instant::now());
+            }
+            flags.running_changed.store(true, Ordering::Release);
+            trigger_wakeup = true;
+        }
+    }
+
+    if trigger_wakeup {
+        if let Some(wakeup) = flags.wakeup_fn {
+            if !flags.wakeup_scheduled.swap(true, Ordering::AcqRel) {
+                wakeup();
+            }
         }
     }
     0
@@ -178,21 +205,33 @@ pub struct TapEngine {
     pub config: MixerConfig,
     pub apps: Vec<AudioApp>,
     active_taps: HashMap<String, ActiveTap>,
+    last_played_at: HashMap<String, Instant>,
+    oid_to_app_key: HashMap<AudioObjectID, String>,
+    watched_process_oids: HashSet<AudioObjectID>,
     pub last_error: Option<String>,
     listener_flags: Arc<ListenerFlags>,
     listener_ctx: *mut c_void,
 }
 
 impl TapEngine {
+    #[allow(dead_code)]
     pub fn new() -> Self {
+        Self::new_with_wakeup(None)
+    }
+
+    pub fn new_with_wakeup(wakeup_fn: Option<fn()>) -> Self {
         let config = MixerConfig::load();
         let listener_flags = Arc::new(ListenerFlags {
             output_changed: AtomicBool::new(false),
             processes_changed: AtomicBool::new(false),
+            running_changed: AtomicBool::new(false),
+            wakeup_scheduled: AtomicBool::new(false),
+            recent_oid_events: Mutex::new(HashMap::new()),
+            wakeup_fn,
         });
         let listener_ctx = Arc::into_raw(Arc::clone(&listener_flags)) as *mut c_void;
 
-        // Register Core Audio event listeners (zero-polling event notifications).
+        // Register Core Audio event listeners (zero-polling push notifications).
         let out_addr = AudioObjectPropertyAddress {
             m_selector: coreaudio::kAudioHardwarePropertyDefaultOutputDevice,
             m_scope: coreaudio::kAudioObjectPropertyScopeGlobal,
@@ -222,6 +261,9 @@ impl TapEngine {
             config,
             apps: Vec::new(),
             active_taps: HashMap::new(),
+            last_played_at: HashMap::new(),
+            oid_to_app_key: HashMap::new(),
+            watched_process_oids: HashSet::new(),
             last_error: None,
             listener_flags,
             listener_ctx,
@@ -246,9 +288,36 @@ impl TapEngine {
             .any(|t| t.looks_silenced_by_permission())
     }
 
-    /// Check Core Audio property change flags and reconcile taps if needed.
+    /// Returns true if `app_key` played audio within the recent notification-catch window.
+    pub fn is_recently_played(&self, app_key: &str) -> bool {
+        self.last_played_at
+            .get(app_key)
+            .is_some_and(|t| t.elapsed() < RECENT_AUDIO_GRACE)
+    }
+
+    pub fn last_played_at(&self, app_key: &str) -> Option<Instant> {
+        self.last_played_at
+            .get(app_key)
+            .copied()
+            .filter(|t| t.elapsed() < RECENT_AUDIO_GRACE)
+    }
+
+    /// Prune expired recent-audio entries; returns true if any entry expired.
+    pub fn prune_expired_recent(&mut self) -> bool {
+        let before = self.last_played_at.len();
+        self.last_played_at
+            .retain(|_, ts| ts.elapsed() < RECENT_AUDIO_GRACE);
+        self.last_played_at.len() != before
+    }
+
+    /// Check Core Audio property change flags and reconcile listeners/taps if needed.
     /// Returns true if anything changed.
     pub fn poll_coreaudio_events(&mut self) -> bool {
+        // Clear wakeup flag BEFORE reading event flags so concurrent events never get lost.
+        self.listener_flags
+            .wakeup_scheduled
+            .store(false, Ordering::Release);
+
         let out_changed = self
             .listener_flags
             .output_changed
@@ -257,8 +326,12 @@ impl TapEngine {
             .listener_flags
             .processes_changed
             .swap(false, Ordering::AcqRel);
+        let run_changed = self
+            .listener_flags
+            .running_changed
+            .swap(false, Ordering::AcqRel);
 
-        if out_changed || proc_changed {
+        if out_changed || proc_changed || run_changed {
             self.refresh_apps_and_sync_taps();
             true
         } else {
@@ -266,8 +339,96 @@ impl TapEngine {
         }
     }
 
+    fn sync_process_running_listeners(&mut self) {
+        let raw_oids: HashSet<AudioObjectID> =
+            coreaudio::list_process_objects().into_iter().collect();
+        let piro_addr = AudioObjectPropertyAddress {
+            m_selector: coreaudio::kAudioProcessPropertyIsRunningOutput,
+            m_scope: coreaudio::kAudioObjectPropertyScopeGlobal,
+            m_element: coreaudio::kAudioObjectPropertyElementMain,
+        };
+
+        // Detach listeners for exited process objects.
+        let removed: Vec<AudioObjectID> = self
+            .watched_process_oids
+            .difference(&raw_oids)
+            .copied()
+            .collect();
+        for oid in removed {
+            unsafe {
+                let _ = coreaudio::AudioObjectRemovePropertyListener(
+                    oid,
+                    &piro_addr,
+                    coreaudio_property_listener,
+                    self.listener_ctx,
+                );
+            }
+            self.watched_process_oids.remove(&oid);
+        }
+
+        // Attach zero-polling push listeners to newly registered process objects.
+        let added: Vec<AudioObjectID> = raw_oids
+            .difference(&self.watched_process_oids)
+            .copied()
+            .collect();
+        for oid in added {
+            let status = unsafe {
+                coreaudio::AudioObjectAddPropertyListener(
+                    oid,
+                    &piro_addr,
+                    coreaudio_property_listener,
+                    self.listener_ctx,
+                )
+            };
+            if status == 0 {
+                self.watched_process_oids.insert(oid);
+            }
+        }
+    }
+
     pub fn refresh_apps_and_sync_taps(&mut self) {
+        let now = Instant::now();
+        let drained_events: HashMap<AudioObjectID, Instant> = self
+            .listener_flags
+            .recent_oid_events
+            .lock()
+            .map(|mut m| std::mem::take(&mut *m))
+            .unwrap_or_default();
+
         self.apps = process::discover_audio_apps();
+
+        // Build current OID -> app_key lookup and record any playing or recently-chimed apps.
+        let mut new_oid_map: HashMap<AudioObjectID, String> = HashMap::new();
+        for app in &self.apps {
+            if app.is_playing {
+                self.last_played_at.insert(app.key.clone(), now);
+            }
+            for &oid in &app.process_object_ids {
+                new_oid_map.insert(oid, app.key.clone());
+            }
+        }
+
+        for (oid, ts) in drained_events {
+            let key = new_oid_map
+                .get(&oid)
+                .or_else(|| self.oid_to_app_key.get(&oid))
+                .cloned();
+            if let Some(app_key) = key {
+                self.last_played_at
+                    .entry(app_key)
+                    .and_modify(|prev| {
+                        if ts > *prev {
+                            *prev = ts;
+                        }
+                    })
+                    .or_insert(ts);
+            }
+        }
+
+        self.oid_to_app_key = new_oid_map;
+        self.prune_expired_recent();
+        self.sync_process_running_listeners();
+
         let output_uid = coreaudio::default_output_device()
             .and_then(coreaudio::device_uid)
             .ok();
@@ -377,7 +538,20 @@ impl Drop for TapEngine {
             m_scope: coreaudio::kAudioObjectPropertyScopeGlobal,
             m_element: coreaudio::kAudioObjectPropertyElementMain,
         };
+        let piro_addr = AudioObjectPropertyAddress {
+            m_selector: coreaudio::kAudioProcessPropertyIsRunningOutput,
+            m_scope: coreaudio::kAudioObjectPropertyScopeGlobal,
+            m_element: coreaudio::kAudioObjectPropertyElementMain,
+        };
         unsafe {
+            for &oid in &self.watched_process_oids {
+                let _ = coreaudio::AudioObjectRemovePropertyListener(
+                    oid,
+                    &piro_addr,
+                    coreaudio_property_listener,
+                    self.listener_ctx,
+                );
+            }
             let _ = coreaudio::AudioObjectRemovePropertyListener(
                 coreaudio::kAudioObjectSystemObject,
                 &out_addr,
@@ -392,5 +566,24 @@ impl Drop for TapEngine {
             );
             let _ = Arc::from_raw(self.listener_ctx as *const ListenerFlags);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_grace_expires_cleanly() {
+        let mut map: HashMap<String, Instant> = HashMap::new();
+        let now = Instant::now();
+        map.insert("jp.naver.line.mac".to_string(), now);
+        if let Some(old) = now.checked_sub(RECENT_AUDIO_GRACE + Duration::from_secs(5)) {
+            map.insert("com.example.old".to_string(), old);
+        }
+
+        map.retain(|_, ts| ts.elapsed() < RECENT_AUDIO_GRACE);
+        assert!(map.contains_key("jp.naver.line.mac"));
+        assert!(!map.contains_key("com.example.old"));
     }
 }

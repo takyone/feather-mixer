@@ -266,6 +266,10 @@ impl FeatherSlider {
         self.ivars().value.get() as f32
     }
 
+    pub fn is_dragging(&self) -> bool {
+        self.ivars().dragging.get()
+    }
+
     pub fn set_muted(&self, muted: bool) {
         self.ivars().muted.set(muted);
         self.setNeedsDisplay(true);
