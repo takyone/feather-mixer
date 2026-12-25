@@ -5,7 +5,7 @@ use std::ptr;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
-use objc2::{msg_send, ClassType};
+use objc2::{msg_send, sel, ClassType};
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
 use objc2_foundation::{NSArray, NSMutableArray, NSMutableDictionary, NSNumber, NSString};
 
@@ -328,6 +328,18 @@ pub fn create_process_tap(
         let _: () = msg_send![&*desc, setName: &*ns_name];
         let _: () = msg_send![&*desc, setPrivate: Bool::YES];
         let _: () = msg_send![&*desc, setMuteBehavior: CATapMutedWhenTapped];
+
+        // CRITICAL on macOS 26/27+: disable CoreAudio's bundle-ID auto-restore!
+        // By default `isProcessRestoreEnabled` is YES, which causes coreaudiod to
+        // match processes by `kAudioProcessPropertyBundleID`. Since Safari AND every
+        // Safari Web App (e.g. YT Music) share `com.apple.WebKit.GPU`, leaving restore
+        // enabled binds both apps to the same tap! TapEngine manages process lifecycle
+        // strictly by exact AudioObjectID instead.
+        let restore_sel = sel!(setProcessRestoreEnabled:);
+        let has_restore: bool = msg_send![&*desc, respondsToSelector: restore_sel];
+        if has_restore {
+            let _: () = msg_send![&*desc, setProcessRestoreEnabled: Bool::NO];
+        }
     }
 
     let uuid_str: String = unsafe {
